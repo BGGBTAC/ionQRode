@@ -1,0 +1,97 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string for the installer (overrides tag/default)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Determine version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          GH_REF: ${{ github.ref }}
+          GH_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          $v = $env:INPUT_VERSION
+          if ([string]::IsNullOrWhiteSpace($v)) {
+            if ($env:GH_REF.StartsWith("refs/tags/v")) {
+              $v = $env:GH_REF.Substring("refs/tags/v".Length)
+            } else {
+              $v = "0.0.0-$($env:GH_RUN_NUMBER)"
+            }
+          }
+          if ($v -notmatch '^[A-Za-z0-9._+-]+$') {
+            Write-Error "Refusing unsafe version string: $v"
+            exit 1
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Using version: $v"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build ionQRode.exe with PyInstaller
+        run: pyinstaller --noconfirm --onefile --windowed --name ionQRode main.py
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
+          & "$iscc" "/DAppVersion=$env:APP_VERSION" installer\ionQRode.iss
+
+      - name: Upload portable .exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ionQRode-portable-${{ steps.version.outputs.version }}
+          path: dist/ionQRode.exe
+          if-no-files-found: error
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ionQRode-installer-${{ steps.version.outputs.version }}
+          path: dist/installer/ionQRode-Setup-${{ steps.version.outputs.version }}.exe
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release (only for tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ionQRode.exe
+            dist/installer/ionQRode-Setup-${{ steps.version.outputs.version }}.exe
+          draft: false
+          prerelease: false
